@@ -5,31 +5,26 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import kotlinx.coroutines.launch
+import java.net.HttpURLConnection
+import java.net.URL
 
 class NetworkComboMonitor(context: Context) {
 
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
-    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val _activeConnectors = MutableStateFlow<Set<ConnectorType>>(emptySet())
-    val activeConnectors: StateFlow<Set<ConnectorType>> = _activeConnectors.asStateFlow()
-
-    private val _ruleStatuses = MutableStateFlow<List<AuthRuleStatus>>(emptyList())
-    val ruleStatuses: StateFlow<List<AuthRuleStatus>> = _ruleStatuses.asStateFlow()
-
-    private val _eventLogs = MutableStateFlow<List<AuthEventLog>>(emptyList())
-    val eventLogs: StateFlow<List<AuthEventLog>> = _eventLogs.asStateFlow()
-
-    private val previousActiveMap = mutableMapOf<String, Boolean>()
-    private var rules: List<AuthCombinationRule> = DefaultAuthRules.rules
+    private val _portalState = MutableStateFlow(WifiPortalState())
+    val portalState: StateFlow<WifiPortalState> = _portalState.asStateFlow()
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = refreshNetworkState()
@@ -42,12 +37,12 @@ class NetworkComboMonitor(context: Context) {
 
     fun start() {
         val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .build()
         try {
             connectivityManager.registerNetworkCallback(request, networkCallback)
         } catch (_: SecurityException) {
-            // Izin jaringan dibatasi perangkat
+            // Izin dibatasi perangkat
         }
         refreshNetworkState()
     }
@@ -58,80 +53,79 @@ class NetworkComboMonitor(context: Context) {
         } catch (_: IllegalArgumentException) {
             // Callback belum terdaftar
         }
+        scope.cancel()
     }
 
     fun refreshNetworkState() {
-        val detected = mutableSetOf<ConnectorType>()
+        var wifiConnected = false
+        var captivePortal = false
+        var validated = false
+
         @Suppress("DEPRECATION")
-        val allNetworks = connectivityManager.allNetworks
-
-        for (network in allNetworks) {
+        for (network in connectivityManager.allNetworks) {
             val caps = connectivityManager.getNetworkCapabilities(network) ?: continue
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
-                detected.add(ConnectorType.ETHERNET)
-            }
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                detected.add(ConnectorType.WIFI)
-            }
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                detected.add(ConnectorType.CELLULAR)
-            }
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                detected.add(ConnectorType.VPN)
-            }
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_USB)) {
-                detected.add(ConnectorType.USB)
+                wifiConnected = true
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
+                    captivePortal = true
+                }
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    validated = true
+                }
             }
         }
 
-        val proxyHost = System.getProperty("http.proxyHost")
-        if (!proxyHost.isNullOrBlank()) {
-            detected.add(ConnectorType.PROXY)
+        val initialText = when {
+            !wifiConnected -> "Wi-Fi tidak tersambung"
+            captivePortal -> "Captive Portal terdeteksi — perlu login kode"
+            validated -> "Wi-Fi tersambung & akses internet aktif"
+            else -> "Wi-Fi tersambung, memeriksa halaman login..."
         }
 
-        _activeConnectors.value = detected
-        evaluateRules(detected)
+        _portalState.value = _portalState.value.copy(
+            isWifiConnected = wifiConnected,
+            hasCaptivePortal = captivePortal,
+            isInternetValidated = validated,
+            statusText = initialText
+        )
+
+        if (wifiConnected) {
+            probePortalRedirect()
+        }
     }
 
-    private fun evaluateRules(activeSet: Set<ConnectorType>) {
-        val now = timeFormat.format(Date())
-        val updatedLogs = _eventLogs.value.toMutableList()
-
-        val statuses = rules.map { rule ->
-            val matched = rule.requiredConnectors.intersect(activeSet)
-            val missing = rule.requiredConnectors.subtract(activeSet)
-            val isActive = missing.isEmpty()
-            val prev = previousActiveMap[rule.code]
-
-            if (prev == null || prev != isActive) {
-                previousActiveMap[rule.code] = isActive
-                val statusText = if (isActive) "AKTIF" else "TIDAK AKTIF"
-                val detail = if (isActive) {
-                    "Semua penghubung terpenuhi: ${matched.joinToString { it.label }}"
-                } else {
-                    "Menunggu penghubung: ${missing.joinToString { it.label }}"
+    private fun probePortalRedirect() {
+        scope.launch {
+            try {
+                val url = URL("http://connectivitycheck.gstatic.com/generate_204")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 4000
+                    readTimeout = 4000
+                    requestMethod = "GET"
                 }
-                updatedLogs.add(
-                    0,
-                    AuthEventLog(
-                        timestamp = now,
-                        code = rule.code,
-                        status = statusText,
-                        message = detail
+                conn.connect()
+                val code = conn.responseCode
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+
+                if (code in 300..399 && !location.isNullOrBlank()) {
+                    _portalState.value = _portalState.value.copy(
+                        hasCaptivePortal = true,
+                        isInternetValidated = false,
+                        portalUrl = location,
+                        statusText = "Login dibutuhkan — diarahkan ke portal"
                     )
-                )
+                } else if (code == 204) {
+                    _portalState.value = _portalState.value.copy(
+                        hasCaptivePortal = false,
+                        isInternetValidated = true,
+                        statusText = "Internet aktif (tidak ada halaman login)"
+                    )
+                }
+            } catch (_: Exception) {
+                // Abaikan jika gagal memeriksa saat transisi Wi-Fi
             }
-
-            AuthRuleStatus(
-                rule = rule,
-                isActive = isActive,
-                matchedConnectors = matched,
-                missingConnectors = missing,
-                lastChanged = now
-            )
         }
-
-        _ruleStatuses.value = statuses
-        _eventLogs.value = updatedLogs.take(100)
     }
 }
