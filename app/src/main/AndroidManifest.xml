@@ -6,8 +6,9 @@
 
     <application
         android:allowBackup="true"
-        android:label="NetCombo Auth Monitor"
+        android:label="Wi-Fi Voucher Monitor"
         android:supportsRtl="true"
+        android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity
             android:name=".MainActivity"
